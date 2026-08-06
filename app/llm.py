@@ -16,6 +16,7 @@ import random
 import time
 from dataclasses import dataclass
 from datetime import datetime, time as dtime
+from typing import AsyncIterator
 from zoneinfo import ZoneInfo
 
 from openai import AsyncOpenAI
@@ -81,6 +82,16 @@ class LLMResult:
     latency_ms: int
 
 
+@dataclass(frozen=True, slots=True)
+class StreamChunk:
+    """One delta off the wire. The final chunk carries `result`."""
+
+    content: str = ""
+    reasoning: str = ""
+    done: bool = False
+    result: LLMResult | None = None
+
+
 def is_peak(now: datetime | None = None) -> bool:
     now = (now or datetime.now(BEIJING)).astimezone(BEIJING).time()
     return any(start <= now < end for start, end in PEAK_WINDOWS)
@@ -125,16 +136,19 @@ class DeepSeekClient:
     async def aclose(self) -> None:
         await self._client.close()
 
-    async def complete(
+    def _request_shape(
         self,
-        messages: list[dict[str, str]],
-        *,
-        model: str,
         thinking: bool,
-        effort: str | None = None,
-        temperature: float | None = None,
-        max_tokens: int | None = None,
-    ) -> LLMResult:
+        effort: str | None,
+        temperature: float | None,
+        max_tokens: int | None,
+    ) -> tuple[dict[str, object], dict[str, object]]:
+        """Build (extra_body, kwargs).
+
+        Sampling params are only sent when thinking is off. In thinking mode the
+        API ignores them without complaint, so sending them would just be a lie
+        we tell ourselves.
+        """
         extra_body: dict[str, object] = {}
         kwargs: dict[str, object] = {}
 
@@ -146,7 +160,152 @@ class DeepSeekClient:
                 kwargs["temperature"] = temperature
         if max_tokens:
             kwargs["max_tokens"] = max_tokens
+        return extra_body, kwargs
 
+    def _account(
+        self, resp_usage: object, model: str
+    ) -> Usage:
+        u = resp_usage
+        prompt_tokens = getattr(u, "prompt_tokens", 0) or 0
+        completion_tokens = getattr(u, "completion_tokens", 0) or 0
+
+        cached = 0
+        details = getattr(u, "prompt_tokens_details", None)
+        if details is not None:
+            cached = getattr(details, "cached_tokens", 0) or 0
+        elif getattr(u, "prompt_cache_hit_tokens", None) is not None:
+            cached = getattr(u, "prompt_cache_hit_tokens", 0) or 0
+
+        reasoning_tokens = 0
+        cdetails = getattr(u, "completion_tokens_details", None)
+        if cdetails is not None:
+            reasoning_tokens = getattr(cdetails, "reasoning_tokens", 0) or 0
+
+        return Usage(
+            prompt_tokens=prompt_tokens,
+            cached_tokens=cached,
+            completion_tokens=completion_tokens,
+            reasoning_tokens=reasoning_tokens,
+            cost_usd=price(
+                model, prompt_tokens, cached, completion_tokens, self._peak_pricing
+            ),
+        )
+
+    async def stream(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        model: str,
+        thinking: bool,
+        effort: str | None = None,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+    ) -> AsyncIterator[StreamChunk]:
+        """Yield deltas; the final chunk carries the assembled LLMResult.
+
+        Retries only happen before the first token arrives. Once text has been
+        shown to the user, a silent restart would replay content they already
+        read, so a mid-stream failure is raised instead.
+        """
+        extra_body, kwargs = self._request_shape(
+            thinking, effort, temperature, max_tokens
+        )
+        started = time.monotonic()
+        content_parts: list[str] = []
+        reasoning_parts: list[str] = []
+        usage_obj = None
+        opened = False
+
+        for attempt in range(1, MAX_ATTEMPTS + 1):
+            try:
+                stream = await self._client.chat.completions.create(
+                    model=model,
+                    messages=messages,  # type: ignore[arg-type]
+                    stream=True,
+                    stream_options={"include_usage": True},
+                    extra_body=extra_body,
+                    **kwargs,
+                )
+            except APITimeoutError as exc:
+                raise ModelTimeout(str(exc)) from exc
+            except APIStatusError as exc:
+                if exc.status_code == 402:
+                    raise InsufficientBalance(str(exc)) from exc
+                if exc.status_code not in (429, 503, 500, 502, 504):
+                    raise LLMError(f"{exc.status_code}: {exc}") from exc
+                if attempt == MAX_ATTEMPTS:
+                    raise ModelBusy(str(exc)) from exc
+                await asyncio.sleep(_backoff(attempt))
+                continue
+            except (RateLimitError, InternalServerError, APIConnectionError) as exc:
+                if attempt == MAX_ATTEMPTS:
+                    raise ModelBusy(str(exc)) from exc
+                await asyncio.sleep(_backoff(attempt))
+                continue
+
+            opened = True
+            break
+
+        if not opened:  # pragma: no cover - loop above always breaks or raises
+            raise ModelBusy("could not open a stream")
+
+        try:
+            async for event in stream:
+                if getattr(event, "usage", None):
+                    usage_obj = event.usage
+                if not event.choices:
+                    continue
+                delta = event.choices[0].delta
+                text = getattr(delta, "content", None) or ""
+                think = getattr(delta, "reasoning_content", None) or ""
+                if text:
+                    content_parts.append(text)
+                if think:
+                    reasoning_parts.append(think)
+                if text or think:
+                    yield StreamChunk(content=text, reasoning=think)
+        except APITimeoutError as exc:
+            raise ModelTimeout(str(exc)) from exc
+        except (APIConnectionError, APIStatusError) as exc:
+            raise LLMError(f"stream interrupted: {exc}") from exc
+
+        content = "".join(content_parts).strip()
+        if not content:
+            raise LLMError("model returned an empty response")
+
+        latency_ms = int((time.monotonic() - started) * 1000)
+        usage = self._account(usage_obj, model) if usage_obj else Usage()
+        result = LLMResult(
+            content=content,
+            reasoning="".join(reasoning_parts) or None,
+            model=model,
+            usage=usage,
+            latency_ms=latency_ms,
+        )
+        log.info(
+            "%s stream think=%s effort=%s out=%d $%.5f %dms",
+            model,
+            thinking,
+            effort,
+            usage.completion_tokens,
+            usage.cost_usd,
+            latency_ms,
+        )
+        yield StreamChunk(done=True, result=result)
+
+    async def complete(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        model: str,
+        thinking: bool,
+        effort: str | None = None,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+    ) -> LLMResult:
+        extra_body, kwargs = self._request_shape(
+            thinking, effort, temperature, max_tokens
+        )
         started = time.monotonic()
         last_exc: Exception | None = None
 
@@ -184,29 +343,7 @@ class DeepSeekClient:
         content = (choice.message.content or "").strip()
         reasoning = getattr(choice.message, "reasoning_content", None)
 
-        u = resp.usage
-        prompt_tokens = getattr(u, "prompt_tokens", 0) or 0
-        completion_tokens = getattr(u, "completion_tokens", 0) or 0
-        cached = 0
-        details = getattr(u, "prompt_tokens_details", None)
-        if details is not None:
-            cached = getattr(details, "cached_tokens", 0) or 0
-        elif getattr(u, "prompt_cache_hit_tokens", None) is not None:
-            cached = u.prompt_cache_hit_tokens or 0  # type: ignore[attr-defined]
-        reasoning_tokens = 0
-        cdetails = getattr(u, "completion_tokens_details", None)
-        if cdetails is not None:
-            reasoning_tokens = getattr(cdetails, "reasoning_tokens", 0) or 0
-
-        usage = Usage(
-            prompt_tokens=prompt_tokens,
-            cached_tokens=cached,
-            completion_tokens=completion_tokens,
-            reasoning_tokens=reasoning_tokens,
-            cost_usd=price(
-                model, prompt_tokens, cached, completion_tokens, self._peak_pricing
-            ),
-        )
+        usage = self._account(resp.usage, model) if resp.usage else Usage()
 
         if not content:
             raise LLMError("model returned an empty response")
@@ -217,10 +354,10 @@ class DeepSeekClient:
             model,
             thinking,
             effort,
-            prompt_tokens,
-            cached,
-            completion_tokens,
-            reasoning_tokens,
+            usage.prompt_tokens,
+            usage.cached_tokens,
+            usage.completion_tokens,
+            usage.reasoning_tokens,
             usage.cost_usd,
             latency_ms,
         )

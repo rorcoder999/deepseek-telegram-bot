@@ -23,10 +23,16 @@ services:
         value: chat
       - key: MAX_CONTEXT_TURNS
         value: "12"
+      - key: DAILY_BUDGET_USD
+        value: "1.0"
+      - key: STREAM_ENABLED
+        value: "true"
       - key: PEAK_PRICING_ENABLED
         value: "false"
       - key: LOG_LEVEL
         value: INFO
+      - key: LOG_FORMAT
+        value: json
       # Secrets — set these in the Render dashboard, never in this file.
       - key: TELEGRAM_BOT_TOKEN
         sync: false

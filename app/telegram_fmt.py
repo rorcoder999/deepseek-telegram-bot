@@ -236,6 +236,64 @@ def _split_code_block(block: Block, limit: int) -> list[Block]:
     return _pack_lines(block.text.split("\n"), limit, make) or [block]
 
 
+def fence_state(md: str) -> tuple[bool, str]:
+    """Is the markdown currently inside a code fence, and in what language?"""
+    inside, lang = False, ""
+    for line in md.split("\n"):
+        if not _FENCE_ANY.match(line):
+            continue
+        if inside:
+            inside, lang = False, ""
+        else:
+            m = _FENCE_OPEN.match(line)
+            inside, lang = True, (m.group(1).strip() if m else "")
+    return inside, lang
+
+
+def split_for_stream(md: str, limit: int = SAFE_LIMIT) -> tuple[str, str]:
+    """Cut a growing stream buffer into (finished, carry-on).
+
+    Used when a streamed reply outgrows one Telegram message. The cut lands on
+    a paragraph or line boundary, and if it falls inside a code fence the fence
+    is closed in the finished half and reopened in the carry-on — otherwise
+    Telegram renders the orphaned half as literal backticks.
+
+    Returns ("", md) when nothing needs splitting yet.
+    """
+    if len(md_to_html(md)) <= limit:
+        return "", md
+
+    # Reserve room for a fence we may have to close on the way out.
+    budget = max(1, limit - 8)
+
+    # Largest prefix that fits, by binary search on rendered length.
+    lo, hi = 0, len(md)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if len(md_to_html(md[:mid])) <= budget:
+            lo = mid
+        else:
+            hi = mid - 1
+    cut = max(lo, 1)
+
+    # Back off to a nicer boundary, but only a little — retreating to the last
+    # paragraph break in the whole buffer would happily emit a 13-character
+    # message and leave everything else for the next round.
+    floor = int(cut * 0.75)
+    for boundary in ("\n\n", "\n", " "):
+        idx = md.rfind(boundary, floor, cut)
+        if idx > 0:
+            cut = idx + len(boundary)
+            break
+
+    head, tail = md[:cut], md[cut:]
+    inside, lang = fence_state(head)
+    if inside:
+        head = head.rstrip("\n") + "\n```"
+        tail = f"```{lang}\n" + tail.lstrip("\n")
+    return head, tail
+
+
 def chunk_html(md: str, limit: int = SAFE_LIMIT) -> list[str]:
     """Render markdown and pack it into Telegram-sized HTML messages."""
     limit = min(limit, TELEGRAM_LIMIT)

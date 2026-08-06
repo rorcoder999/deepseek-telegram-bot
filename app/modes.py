@@ -263,6 +263,68 @@ def get_mode(key: str | None) -> Mode:
     return MODE_REGISTRY.get(key or "", MODE_REGISTRY[DEFAULT_MODE_KEY])
 
 
+# Used when an override turns thinking off on a mode that never had a
+# temperature of its own (Deep Reason + /effort off, say).
+FALLBACK_TEMPERATURE = 1.0
+
+
+@dataclass(frozen=True, slots=True)
+class Effective:
+    """What will actually be sent, after per-user overrides are applied."""
+
+    mode: Mode
+    engine: str
+    effort: str  # "off" | "low" | "high" | "xhigh" | "max"
+    temperature: float | None
+
+    @property
+    def thinking(self) -> bool:
+        return self.effort != "off"
+
+    @property
+    def api_effort(self) -> str | None:
+        return self.effort if self.thinking else None
+
+    @property
+    def header(self) -> str:
+        return header_line(self.mode, self.engine, self.effort)
+
+    @property
+    def overridden(self) -> bool:
+        return (
+            self.engine != self.mode.engine
+            or self.effort != self.mode.effort_token
+            or (not self.thinking and self.temperature != self.mode.temperature)
+        )
+
+
+def resolve(
+    mode: Mode,
+    engine_override: str | None = None,
+    effort_override: str | None = None,
+    temp_override: float | None = None,
+) -> Effective:
+    """Fold a mode and the user's overrides into one concrete request shape.
+
+    Temperature is forced to None whenever thinking ends up on, no matter what
+    the user pinned — the API would ignore it silently, and reporting a value we
+    know has no effect is worse than reporting none.
+    """
+    engine = engine_override if engine_override in ENGINES else mode.engine
+    effort = effort_override if effort_override in EFFORTS else mode.effort_token
+
+    if effort != "off":
+        temperature = None
+    elif temp_override is not None:
+        temperature = temp_override
+    elif mode.temperature is not None:
+        temperature = mode.temperature
+    else:
+        temperature = FALLBACK_TEMPERATURE
+
+    return Effective(mode=mode, engine=engine, effort=effort, temperature=temperature)
+
+
 def header_line(mode: Mode, engine: str, effort: str) -> str:
     """e.g. '🚀 Aerospace · pro · think:high'"""
     short = "pro" if engine == ENGINE_PRO else "flash"

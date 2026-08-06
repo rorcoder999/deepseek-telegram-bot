@@ -9,13 +9,26 @@ from telegram.error import BadRequest
 from telegram.ext import ContextTypes
 
 from .. import db
-from ..modes import MODE_ORDER, MODE_REGISTRY, get_mode, header_line
+from ..modes import (
+    EFFORT_LABELS,
+    EFFORTS,
+    ENGINE_LABELS,
+    ENGINES,
+    MODE_ORDER,
+    MODE_REGISTRY,
+    get_mode,
+    header_line,
+    resolve,
+)
 from .access import ensure_user
 
 log = logging.getLogger(__name__)
 
 CB_MODE = "m:"
 CB_CTX = "ctx:"
+CB_ENGINE = "e:"
+CB_EFFORT = "f:"
+CB_BROADCAST = "bc:"
 CB_NOOP = "noop"
 
 
@@ -30,6 +43,42 @@ def mode_keyboard(current: str) -> InlineKeyboardMarkup:
         )
     rows = [buttons[i : i + 2] for i in range(0, len(buttons), 2)]
     return InlineKeyboardMarkup(rows)
+
+
+def engine_keyboard(current: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton(
+                    f"{'● ' if e == current else ''}{ENGINE_LABELS[e]}",
+                    callback_data=f"{CB_ENGINE}{e}",
+                )
+                for e in ENGINES
+            ]
+        ]
+    )
+
+
+def effort_keyboard(current: str) -> InlineKeyboardMarkup:
+    buttons = [
+        InlineKeyboardButton(
+            f"{'● ' if e == current else ''}{EFFORT_LABELS[e]}",
+            callback_data=f"{CB_EFFORT}{e}",
+        )
+        for e in EFFORTS
+    ]
+    return InlineKeyboardMarkup([buttons[:3], buttons[3:]])
+
+
+def broadcast_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("Send", callback_data=f"{CB_BROADCAST}go"),
+                InlineKeyboardButton("Cancel", callback_data=f"{CB_BROADCAST}no"),
+            ]
+        ]
+    )
 
 
 def context_keyboard() -> InlineKeyboardMarkup:
@@ -105,4 +154,53 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         await _safe_edit(query, f"{mode.label}\n{mode_summary(mode)}\n\n{tail}", None)
         return
 
+    if data.startswith(CB_ENGINE):
+        engine = data[len(CB_ENGINE) :]
+        if engine not in ENGINES:
+            return
+        await db.set_override(user.user_id, "engine_override", engine)
+        await _safe_edit(query, f"Engine → {ENGINE_LABELS[engine]}", None)
+        return
+
+    if data.startswith(CB_EFFORT):
+        effort = data[len(CB_EFFORT) :]
+        if effort not in EFFORTS:
+            return
+        await db.set_override(user.user_id, "effort_override", effort)
+        mode = get_mode(user.mode)
+        eff = resolve(mode, user.engine_override, effort, user.temp_override)
+        note = (
+            "\nTemperature is ignored while thinking is on."
+            if eff.thinking
+            else f"\nTemperature back in play: {eff.temperature}"
+        )
+        await _safe_edit(query, f"Thinking → {EFFORT_LABELS[effort]}{note}", None)
+        return
+
+    if data.startswith(CB_BROADCAST):
+        await _handle_broadcast(query, context, user, data[len(CB_BROADCAST) :])
+        return
+
     log.warning("Unhandled callback data: %r", data)
+
+
+async def _handle_broadcast(query, context, user, choice: str) -> None:
+    """Fan out an admin message. Confirmed in the UI before anything is sent."""
+    settings = context.bot_data["settings"]
+    pending = context.bot_data.get("pending_broadcast", {})
+    text = pending.pop(user.user_id, None)
+
+    if not settings.admin_user_id or user.user_id != settings.admin_user_id:
+        return
+    if choice != "go" or not text:
+        await _safe_edit(query, "Broadcast cancelled.", None)
+        return
+
+    sent = failed = 0
+    for uid in await db.allowed_user_ids():
+        try:
+            await context.bot.send_message(uid, text)
+            sent += 1
+        except Exception:  # noqa: BLE001 - one blocked user must not stop the rest
+            failed += 1
+    await _safe_edit(query, f"Broadcast sent to {sent} user(s), {failed} failed.", None)

@@ -24,8 +24,14 @@ log = logging.getLogger(__name__)
 
 COMMANDS = [
     BotCommand("mode", "Switch mode"),
+    BotCommand("engine", "Flash or Pro"),
+    BotCommand("effort", "Thinking level"),
+    BotCommand("temp", "Temperature (thinking off only)"),
     BotCommand("reset", "Clear this mode's history"),
     BotCommand("settings", "Show what is active"),
+    BotCommand("stats", "Token spend"),
+    BotCommand("stream", "Toggle live replies"),
+    BotCommand("reasoning", "Toggle chain of thought"),
     BotCommand("header", "Toggle the reply header"),
     BotCommand("sysprompt", "Set your own system prompt (Custom mode)"),
     BotCommand("help", "Command reference"),
@@ -56,7 +62,7 @@ def build_application(settings) -> Application:  # noqa: ANN001 - Settings
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     settings = get_settings()
-    configure_logging(settings.log_level)
+    configure_logging(settings.log_level, settings.log_format)
     log.info("Starting deepseek-telegram-bot %s", __version__)
 
     await db.init(settings.resolve_db_path())

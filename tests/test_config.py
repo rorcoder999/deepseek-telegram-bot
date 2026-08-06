@@ -94,6 +94,24 @@ def test_unwritable_db_path_falls_back_instead_of_raising(monkeypatch, tmp_path)
     assert str(blocker) not in resolved  # fell back somewhere else entirely
 
 
+def test_render_disk_path_is_redirected_locally(monkeypatch):
+    # Off Render, /var/data means nothing — and on Windows it resolves to
+    # C:\var\data, creating a junk directory at the drive root.
+    monkeypatch.delenv("RENDER", raising=False)
+    settings = build(monkeypatch, DB_PATH="/var/data/bot.db")
+    resolved = settings.resolve_db_path().replace("\\", "/")
+    assert not resolved.startswith("/var/data")
+    assert "var/data" not in resolved
+    assert resolved.endswith("bot.db")
+
+
+def test_render_disk_path_is_honoured_on_render(monkeypatch, tmp_path):
+    monkeypatch.setenv("RENDER", "true")
+    mount = tmp_path / "var" / "data"
+    settings = build(monkeypatch, DB_PATH=str(mount / "bot.db"))
+    assert settings.resolve_db_path() == str(mount / "bot.db")
+
+
 def test_writable_db_path_is_used_as_given(monkeypatch, tmp_path):
     target = tmp_path / "data" / "bot.db"
     settings = build(monkeypatch, DB_PATH=str(target))

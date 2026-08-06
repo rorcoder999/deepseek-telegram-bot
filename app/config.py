@@ -40,10 +40,20 @@ class Settings(BaseSettings):
     peak_pricing_enabled: bool = False
     request_timeout_s: float = 120.0
     log_level: str = "INFO"
+    log_format: str = "text"  # "text" | "json"
 
     # Per-user token bucket for the chat handler.
     rate_limit_burst: int = 4
     rate_limit_per_minute: float = 12.0
+
+    # Per-user spend ceiling per UTC day. 0 disables the cap. One pro/max query
+    # can run $0.02-0.10, so an unattended loop is a real way to lose money.
+    daily_budget_usd: float = 1.0
+
+    # Streaming edit throttle. Telegram floods if you edit faster than this.
+    stream_enabled: bool = True
+    stream_min_interval_s: float = 1.2
+    stream_min_chars: int = 60
 
     stream_placeholder: str = Field(
         default="🤔 Thinking…", description="First message sent while generating."
@@ -96,6 +106,15 @@ class Settings(BaseSettings):
         and shout about it, because that means the DB is wiped on restart.
         """
         target = Path(self.db_path)
+
+        # /var/data is the Render Disk mount. Off Render it is meaningless —
+        # and on Windows it silently resolves to C:\var\data, littering the
+        # drive root with a directory nobody asked for.
+        if not is_render() and str(target).replace("\\", "/").startswith("/var/data"):
+            local = Path.cwd() / "bot.db"
+            log.info("Not on Render — using %s instead of %s", local, target)
+            target = local
+
         parent = target.parent
         try:
             parent.mkdir(parents=True, exist_ok=True)
@@ -120,10 +139,39 @@ def get_settings() -> Settings:
     return Settings()  # type: ignore[call-arg]
 
 
-def configure_logging(level: str) -> None:
+class JsonFormatter(logging.Formatter):
+    """Render logs as one JSON object per line, for Render's log search."""
+
+    def format(self, record: logging.LogRecord) -> str:
+        import json
+
+        payload = {
+            "ts": self.formatTime(record, "%Y-%m-%dT%H:%M:%S"),
+            "level": record.levelname,
+            "logger": record.name,
+            "msg": record.getMessage(),
+        }
+        for key in ("user_id", "mode", "model", "cost_usd", "latency_ms"):
+            value = getattr(record, key, None)
+            if value is not None:
+                payload[key] = value
+        if record.exc_info:
+            payload["exc"] = self.formatException(record.exc_info)
+        return json.dumps(payload, ensure_ascii=False)
+
+
+def configure_logging(level: str, fmt: str = "text") -> None:
+    handler = logging.StreamHandler()
+    if fmt.lower() == "json":
+        handler.setFormatter(JsonFormatter())
+    else:
+        handler.setFormatter(
+            logging.Formatter("%(asctime)s %(levelname)-8s %(name)s: %(message)s")
+        )
     logging.basicConfig(
         level=getattr(logging, level.upper(), logging.INFO),
-        format="%(asctime)s %(levelname)-8s %(name)s: %(message)s",
+        handlers=[handler],
+        force=True,
     )
     # httpx logs every outbound request at INFO; that is one line per API call.
     logging.getLogger("httpx").setLevel(logging.WARNING)

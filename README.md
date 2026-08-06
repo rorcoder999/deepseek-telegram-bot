@@ -3,9 +3,7 @@
 A mode-driven Telegram bot on DeepSeek V4, deployed as a single Render Web
 Service in webhook mode with SQLite on a mounted Disk.
 
-**Status: steps 1–5 of the build plan are complete and tested.** Streaming,
-`/engine` `/effort` `/temp` `/pin` overrides, `/stats` and budget caps are the
-next pass — see [Not built yet](#not-built-yet).
+**Status: all ten build steps are complete.** 140 tests, no known gaps.
 
 ---
 
@@ -59,15 +57,38 @@ not drag orbital mechanics into a poem. On a keyboard switch you get an explicit
 
 | Command | Does |
 |---|---|
-| `/mode` | inline keyboard |
-| `/mode <key>` | switch directly |
-| `/reset` | clear this mode's history |
-| `/reset all` | clear every mode's history |
-| `/settings` | show the active engine, thinking level, memory, stored turns |
+| `/mode` · `/mode <key>` | inline keyboard, or switch directly |
+| `/reset` · `/reset all` | clear this mode's history, or every mode's |
+| `/settings` | the active engine, thinking level, memory, spend |
+| `/stats` | token spend today and over 7 days, broken down by model |
+| `/engine` | ⚡ Flash or 🔬 Pro |
+| `/effort` | Off / Low / High / XHigh / Max |
+| `/temp <0.0–2.0>` | sampling temperature — refused while thinking is on |
+| `/pin` | keep overrides across mode switches |
+| `/clear` | drop all overrides |
+| `/stream` | toggle live-updating replies |
+| `/reasoning` | toggle the collapsed chain-of-thought block |
 | `/header` | toggle the reply header |
-| `/sysprompt <text>` | set your own prompt (applies in `custom` mode); `/sysprompt clear` removes it |
+| `/sysprompt <text>` | your own prompt (`custom` mode); `/sysprompt clear` removes it |
+| `/broadcast <text>` | admin only, with a confirm step |
 | `/id` | your Telegram user id — you need this for the allowlist |
 | `/help` | everything |
+
+### Overrides and why they expire
+
+An override changes one axis without leaving the mode. They are **dropped on a
+mode switch** unless you `/pin` them — that rule is enforced in `set_mode`'s SQL,
+not in Python, so no code path can bypass it. Without it you get silent state
+bleed: someone sets `max` effort in Deep Reason, forgets, switches to Chat, and
+burns pro-tier reasoning tokens on "hey".
+
+When an override is active the reply header gains a `✎`, so an unusual bill
+always has a visible cause.
+
+`/temp` is **refused** while thinking is on, with an explanation, rather than
+accepted and quietly discarded by the API. And when `/effort off` lands on a mode
+that never had a temperature of its own (Deep Reason), resolution falls back to
+1.0 rather than sending nothing.
 
 ---
 
@@ -193,25 +214,62 @@ formatting bug must never eat an answer.
 | Telegram | > 4096 chars | split on block boundaries, never inside a fence |
 | Telegram | HTML parse error | resend as plain text |
 | Telegram | "message is not modified" | caught and ignored |
+| Telegram | edit flood control | `RetryAfter` honoured, next tick carries the text |
 | Bot | unauthorized user | one flat decline, allowlist never echoed |
 | Bot | flooding | per-user token bucket (4 burst, 12/min) |
+| Bot | daily budget hit | refused with the number and the reset time |
 
 `sendChatAction("typing")` is refreshed every 4 s while generating — Telegram
 expires it after ~5 s, and long pro calls look dead without it.
 
-## Not built yet
+## Streaming
 
-Steps 6–10 of the plan, each independently additive:
+Replies update live in one message. Edits are throttled on **both** axes — at
+least 1.2 s apart *and* at least 60 new characters. Time alone is not enough: a
+slow trickle would still burn an edit per token and hit flood control.
 
-- streaming with throttled edits (≥1.2 s and >60 new chars per edit)
-- `/engine`, `/effort`, `/temp`, `/pin` overrides — the DB columns and the
-  "unpinned overrides die on mode switch" logic are already in place and tested,
-  only the commands are missing
-- `/stats` over `usage_log`, per-user daily budget cap, admin broadcast
-- `show_reasoning` display of `reasoning_content` (deliberately never stored —
-  the API discards it on replay in the no-tool-call path, so persisting it would
-  inflate every later prompt for nothing)
-- cron keep-alive: point cron-job.org or UptimeRobot at `/healthz` every 10 min
+When a reply outgrows 4096 characters mid-stream the current message is frozen
+and a new one opens. If the cut lands inside a code fence, the fence is **closed
+in the finished message and reopened in the next** — otherwise Telegram renders
+the orphaned half as literal backticks. `split_for_stream` binary-searches for
+the largest prefix that fits, then backs off to a paragraph or line boundary
+within the last 25%, so cuts land somewhere sensible instead of wherever the
+first boundary happened to be.
+
+On thinking modes, `reasoning_content` streams into the placeholder as a live
+`💭` preview and is replaced the moment real content starts. With `/reasoning`
+on, the finished reply carries it as a collapsed `<blockquote expandable>`.
+It is **never written to history** — the API discards it on replay in the
+no-tool-call path, so storing it would inflate every later prompt for nothing.
+
+`/stream` turns all of this off per user; `STREAM_ENABLED=false` turns it off
+service-wide.
+
+## Budget
+
+`DAILY_BUDGET_USD` (default 1.0) is a per-user ceiling on `usage_log` spend,
+checked before each call and reset at 00:00 UTC. Set 0 to disable. `/stats` shows
+what is left.
+
+This exists because pro at `max` effort is genuinely dangerous: reasoning tokens
+bill as output, and an unattended loop can spend real money in minutes.
+
+## Keeping it awake
+
+Free instances spin down after ~15 min idle, and the first message back takes
+30–60 s. Telegram retries the webhook so nothing is lost, but the reply feels
+broken. Point a free external cron at the health endpoint every 10 minutes:
+
+```
+https://<service>.onrender.com/healthz
+```
+
+cron-job.org or UptimeRobot both do this. Note the arithmetic: an always-on
+service burns ~730 of the 750 free instance-hours per month, so this works for
+exactly one service with no headroom for a second.
+
+`LOG_FORMAT=json` emits one JSON object per line, which makes Render's log search
+usable — `render.yaml` sets it by default.
 
 ## Tests
 
@@ -219,6 +277,20 @@ Steps 6–10 of the plan, each independently additive:
 pytest -q
 ```
 
-79 tests: markdown/HTML rendering and chunk-boundary safety, mode registry
-invariants, pricing maths, per-mode history isolation and trimming, and webhook
-auth including the junk-payload path.
+140 tests. The suite is isolated from `.env`: `conftest.py` populates the
+environment itself and disables `env_file`, so results never depend on which
+token happens to be sitting in a local file.
+
+Coverage concentrates on the parts that break in production rather than the
+parts that are easy to test:
+
+| File | What it pins down |
+|---|---|
+| `test_telegram_fmt.py` | escaping, chunk boundaries, fences never torn, no content lost |
+| `test_stream_split.py` | mid-stream splits close and reopen fences, splitting always makes progress |
+| `test_streaming_flow.py` | the edit loop end to end against a fake client — throttling, spill into new messages, reasoning preview |
+| `test_overrides.py` | thinking is never paired with a temperature, on any mode, under any override |
+| `test_config.py` | every way a bad env var can stop the service booting |
+| `test_db.py` | per-mode history isolation, trimming, pinned vs unpinned overrides |
+| `test_usage.py` | spend windows, per-user isolation, column allowlisting |
+| `test_webhook.py` | both secrets, and that junk payloads still return 200 |

@@ -321,6 +321,73 @@ async def log_usage(
     )
 
 
+async def spend_since(user_id: int, since_iso: str) -> float:
+    row = await _fetchone(
+        "SELECT COALESCE(SUM(cost_usd), 0) AS s FROM usage_log "
+        "WHERE user_id = ? AND created_at >= ?",
+        (user_id, since_iso),
+    )
+    return float(row["s"]) if row else 0.0
+
+
+async def spend_today(user_id: int) -> float:
+    start = datetime.now(timezone.utc).strftime("%Y-%m-%dT00:00:00+00:00")
+    return await spend_since(user_id, start)
+
+
+async def usage_summary(user_id: int, since_iso: str) -> dict[str, Any]:
+    row = await _fetchone(
+        """
+        SELECT COUNT(*)                        AS calls,
+               COALESCE(SUM(cost_usd), 0)      AS cost,
+               COALESCE(SUM(prompt_tokens), 0) AS prompt,
+               COALESCE(SUM(cached_tokens), 0) AS cached,
+               COALESCE(SUM(completion_tokens), 0) AS completion,
+               COALESCE(SUM(reasoning_tokens), 0)  AS reasoning,
+               COALESCE(AVG(latency_ms), 0)    AS latency
+          FROM usage_log
+         WHERE user_id = ? AND created_at >= ?
+        """,
+        (user_id, since_iso),
+    )
+    return dict(row) if row else {}
+
+
+async def usage_by_model(user_id: int, since_iso: str) -> list[dict[str, Any]]:
+    rows = await _fetchall(
+        """
+        SELECT model,
+               COUNT(*)                   AS calls,
+               COALESCE(SUM(cost_usd), 0) AS cost
+          FROM usage_log
+         WHERE user_id = ? AND created_at >= ?
+         GROUP BY model
+         ORDER BY cost DESC
+        """,
+        (user_id, since_iso),
+    )
+    return [dict(r) for r in rows]
+
+
+async def allowed_user_ids() -> list[int]:
+    rows = await _fetchall("SELECT user_id FROM users WHERE is_allowed = 1")
+    return [r["user_id"] for r in rows]
+
+
+async def set_override(user_id: int, column: str, value: object) -> None:
+    if column not in {"engine_override", "effort_override", "temp_override"}:
+        raise ValueError(f"not an override column: {column}")
+    await _write(f"UPDATE users SET {column} = ? WHERE user_id = ?", (value, user_id))
+
+
+async def clear_overrides(user_id: int) -> None:
+    await _write(
+        "UPDATE users SET engine_override = NULL, effort_override = NULL, "
+        "temp_override = NULL, pinned = 0 WHERE user_id = ?",
+        (user_id,),
+    )
+
+
 async def healthy() -> bool:
     try:
         await _fetchone("SELECT 1")
