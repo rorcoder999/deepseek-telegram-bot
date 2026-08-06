@@ -1,15 +1,26 @@
+# Two supported shapes:
+#
+#   starter (this file, as written) — a 1 GB Disk at /var/data, DB_PATH pointing
+#     at it, history survives restarts. ~$7/mo.
+#
+#   free — see "Running on the free tier" in the README. A Disk requires a paid
+#     instance, so on `free` you must delete the `disk:` block below AND set
+#     DB_PATH to /tmp/bot.db. The bot works, but the DB is wiped on every
+#     restart, redeploy and spin-down — including usage_log, which is what
+#     DAILY_BUDGET_USD is enforced from. Keep ALLOWED_USER_IDS set.
+#
 services:
   - type: web
     name: deepseek-telegram-bot
     runtime: python
-    # A Disk requires a paid instance type; on `free` the mount is rejected and
-    # the bot falls back to a temp file that dies with the container.
+    # A Disk requires a paid instance type; on `free` the mount is rejected.
     plan: starter
     region: singapore
     buildCommand: pip install -r requirements.txt
     startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT
     healthCheckPath: /healthz
     autoDeploy: true
+    # Delete this whole block on the free tier — the mount is rejected there.
     disk:
       name: bot-data
       mountPath: /var/data
@@ -17,6 +28,8 @@ services:
     envVars:
       - key: PYTHON_VERSION
         value: "3.12.6"
+      # Must match disk.mountPath above. On the free tier use /tmp/bot.db —
+      # ephemeral either way, but /tmp is unambiguous and the log says so.
       - key: DB_PATH
         value: /var/data/bot.db
       - key: DEFAULT_MODE

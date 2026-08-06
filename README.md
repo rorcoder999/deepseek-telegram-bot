@@ -117,6 +117,13 @@ deliberate, so a misconfigured deploy is visible rather than mysterious.
 1. Push this repo to GitHub.
 2. Render → **New → Blueprint** → point at the repo. `render.yaml` declares a
    Web Service with a 1 GB Disk at `/var/data` and health check `/healthz`.
+
+   **Use Blueprint, not New → Web Service.** The Web Service flow ignores
+   `render.yaml` entirely — it prompts for a start command and creates the
+   service with *no* env vars, so the first boot dies on `Field required` for
+   the three required secrets. If you go that route you must set all fourteen
+   variables, the disk, `healthCheckPath`, and `PYTHON_VERSION` by hand.
+
 3. Set the five secret env vars in the dashboard (they are `sync: false` in the
    blueprint, so Render prompts for them):
 
@@ -157,10 +164,41 @@ Rejected users get one flat line — the bot never hints at who is on the list.
 ### Persistence
 
 `render.yaml` uses `plan: starter` because **a Disk requires a paid instance**.
-On the free plan the mount is rejected, and the app falls back to a temp file and
-logs a banner warning that history dies on every restart. It will run; it just
-forgets. Free tier also spins down after ~15 min idle — Telegram retries the
-webhook so nothing is lost, but the first reply after idle takes 30–60 s.
+The Disk mounts at `/var/data` and `DB_PATH` points into it, so the SQLite file
+survives restarts and redeploys. The two values must agree; if `DB_PATH` points
+somewhere the Disk isn't, you get a working bot with amnesia and no error.
+
+### Running on the free tier
+
+Free works. You give up durable storage, and that costs more than just chat
+history. Three changes:
+
+1. **Delete the `disk:` block** from `render.yaml` (or don't add a disk, if you
+   created the service by hand). Free instances reject the mount.
+2. **Set `DB_PATH=/tmp/bot.db`.** Leaving it at `/var/data/bot.db` is ambiguous:
+   depending on container permissions the app either creates a plain ephemeral
+   directory there and says nothing, or fails the write probe in
+   `resolve_db_path` and falls back to a temp file with a loud banner. Same
+   outcome, but only one of them tells you. `/tmp` is honest.
+3. **Keep `ALLOWED_USER_IDS` set.** See below for why it matters more here.
+
+**Everything in SQLite resets on each restart, redeploy and spin-down** — not
+just history. `user_state` and `usage_log` are in the same file, so mode
+selection, pinned overrides, `/stream` and `/header` toggles, and `/stats` all
+go back to defaults.
+
+The consequence worth understanding: **`DAILY_BUDGET_USD` is computed from
+`usage_log`**, so a wipe re-arms the cap at zero. Across several cold starts a
+user can spend past the daily ceiling. On the free tier the allowlist — not the
+budget — is your real spend protection.
+
+Free also spins down after ~15 min idle. Telegram retries the webhook so nothing
+is lost, but the first reply after idle takes 30–60 s. See
+[Keeping it awake](#keeping-it-awake) — and note it burns ~730 of the 750 free
+instance-hours per month.
+
+Moving to Starter later is a config change, not a code change: add the disk, set
+`DB_PATH` back to `/var/data/bot.db`.
 
 ---
 
@@ -253,6 +291,11 @@ what is left.
 
 This exists because pro at `max` effort is genuinely dangerous: reasoning tokens
 bill as output, and an unattended loop can spend real money in minutes.
+
+The ceiling is only as durable as the database. On a deployment without a
+mounted Disk, `usage_log` is wiped on every restart and the cap re-arms at zero —
+see [Running on the free tier](#running-on-the-free-tier). Durable storage is
+what makes this a real limit rather than a best-effort one.
 
 ## Keeping it awake
 
