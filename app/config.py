@@ -8,7 +8,7 @@ import tempfile
 from functools import lru_cache
 from pathlib import Path
 
-from pydantic import Field
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 log = logging.getLogger(__name__)
@@ -48,6 +48,26 @@ class Settings(BaseSettings):
     stream_placeholder: str = Field(
         default="🤔 Thinking…", description="First message sent while generating."
     )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _blank_means_unset(cls, data: object) -> object:
+        """Treat `KEY=` as "not set" rather than as the empty string.
+
+        A blank line in .env is how you say "I don't have one of these", and
+        both .env.example and render.yaml ship optional keys blank. Without
+        this, `ADMIN_USER_ID=` fails int parsing and the whole service refuses
+        to boot. Dropping the key instead lets the declared default apply — and
+        a blanked-out *required* field still fails, with "field required",
+        which is the error you actually want to read.
+        """
+        if isinstance(data, dict):
+            return {
+                k: v
+                for k, v in data.items()
+                if not (isinstance(v, str) and not v.strip())
+            }
+        return data
 
     @property
     def base_url(self) -> str:

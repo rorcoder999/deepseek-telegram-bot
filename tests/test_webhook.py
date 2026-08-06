@@ -1,15 +1,10 @@
 """Webhook auth. Both the path secret and the header secret must match."""
 
-import os
 from types import SimpleNamespace
 
 import pytest
 
-os.environ.setdefault("TELEGRAM_BOT_TOKEN", "123:test")
-os.environ.setdefault("DEEPSEEK_API_KEY", "sk-test")
-os.environ.setdefault("WEBHOOK_SECRET", "s3cret")
-
-from app.main import webhook  # noqa: E402
+from app.main import webhook
 
 pytestmark = pytest.mark.asyncio
 
