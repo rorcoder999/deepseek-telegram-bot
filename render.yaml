@@ -1,0 +1,40 @@
+services:
+  - type: web
+    name: deepseek-telegram-bot
+    runtime: python
+    # A Disk requires a paid instance type; on `free` the mount is rejected and
+    # the bot falls back to a temp file that dies with the container.
+    plan: starter
+    region: singapore
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /healthz
+    autoDeploy: true
+    disk:
+      name: bot-data
+      mountPath: /var/data
+      sizeGB: 1
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.12.6"
+      - key: DB_PATH
+        value: /var/data/bot.db
+      - key: DEFAULT_MODE
+        value: chat
+      - key: MAX_CONTEXT_TURNS
+        value: "12"
+      - key: PEAK_PRICING_ENABLED
+        value: "false"
+      - key: LOG_LEVEL
+        value: INFO
+      # Secrets — set these in the Render dashboard, never in this file.
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: DEEPSEEK_API_KEY
+        sync: false
+      - key: WEBHOOK_SECRET
+        sync: false
+      - key: ALLOWED_USER_IDS
+        sync: false
+      - key: ADMIN_USER_ID
+        sync: false
